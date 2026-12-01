@@ -1,0 +1,185 @@
+name: Validate PR 7119 release boundary
+
+on:
+  push:
+    branches:
+      - validation/assimp-7119-release-boundary-20261201
+
+permissions:
+  contents: read
+
+jobs:
+  validate-release-boundary:
+    name: Exact-head authority and artifact checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      EXPECTED_HEAD: 323216413881bc203e2f2d3ffadf8c6fd1888654
+      EXPECTED_WORKFLOW_BLOB: 9865b111157f283514baf231820d49ed3ef38762
+
+    steps:
+      - name: Check validation ref
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = "refs/heads/validation/assimp-7119-release-boundary-20261201"
+
+      - name: Check out immutable PR head
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: 323216413881bc203e2f2d3ffadf8c6fd1888654
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify release workflow authority contract
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          test "$(git rev-parse HEAD:.github/workflows/cd.yml)" = "$EXPECTED_WORKFLOW_BLOB"
+
+          ruby <<'RUBY'
+          require "yaml"
+
+          workflow = YAML.safe_load(File.read(".github/workflows/cd.yml"), aliases: false)
+
+          def check(condition, message)
+            abort("contract check failed: #{message}") unless condition
+          end
+
+          expected_platforms = %w[
+            windows-x64
+            windows-x86
+            windows-arm64
+            macos-x64
+            macos-arm64
+            linux-x64
+          ]
+          expression_open = "$" + "{{"
+
+          check(workflow.dig("permissions", "contents") == "read", "workflow must default to contents: read")
+          check(workflow.fetch("jobs").keys == %w[build publish], "release workflow must contain only build and publish jobs")
+
+          build = workflow.fetch("jobs").fetch("build")
+          matrix = build.dig("strategy", "matrix", "include")
+          check(matrix.map { |entry| entry.fetch("name") } == expected_platforms, "build matrix must contain the exact six platforms")
+          check(!build.key?("permissions") || build.dig("permissions", "contents") == "read", "build must not gain write permission")
+
+          build_steps = build.fetch("steps")
+          checkout = build_steps.find { |step| step["uses"]&.start_with?("actions/checkout@") }
+          check(checkout&.fetch("uses") == "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1", "build checkout must stay pinned")
+          check(checkout.dig("with", "persist-credentials") == false, "build checkout credentials must not persist")
+
+          upload = build_steps.find { |step| step["name"] == "Upload release artifact" }
+          check(upload&.fetch("uses") == "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9", "artifact upload must stay pinned")
+          check(upload.dig("with", "name") == "release-#{expression_open} github.run_id }}-#{expression_open} matrix.name }}", "artifact namespace must bind run and platform")
+          check(upload.dig("with", "if-no-files-found") == "error", "missing build output must fail")
+          check(upload.dig("with", "retention-days") == 30, "artifact retention must remain bounded")
+
+          publish = workflow.fetch("jobs").fetch("publish")
+          check(publish.fetch("needs") == "build", "publish must wait for every build")
+          check(publish.dig("permissions", "contents") == "write", "only publish may request contents: write")
+
+          publish_steps = publish.fetch("steps")
+          check(publish_steps.map { |step| step["name"] } == [
+            "Download release artifacts",
+            "Verify release artifact set",
+            "Upload artifacts to release"
+          ], "publish must contain only the three reviewed steps")
+          check(publish_steps.none? { |step| step["uses"]&.start_with?("actions/checkout@") }, "publish must not check out repository code")
+
+          download = publish_steps.fetch(0)
+          check(download.fetch("uses") == "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333", "artifact download must stay pinned")
+          check(download.dig("with", "pattern") == "release-#{expression_open} github.run_id }}-*", "download must be scoped to the current run")
+          check(download.dig("with", "merge-multiple") == true, "platform artifacts must merge into one verified directory")
+          check(download.dig("with", "digest-mismatch") == "error", "digest mismatch must fail")
+
+          verifier = publish_steps.fetch(1)
+          check(verifier.fetch("shell") == "bash", "verifier must use bash")
+          check(verifier.dig("env", "RELEASE_TAG") == "#{expression_open} github.event.release.tag_name }}", "verifier tag must come from the release event")
+
+          release = publish_steps.fetch(2)
+          check(release.fetch("uses") == "softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60", "release action must stay pinned")
+          check(release.dig("with", "files") == "release-artifacts/*.zip", "release upload must be ZIP-only")
+          check(release.dig("with", "fail_on_unmatched_files") == true, "empty release upload must fail")
+
+          File.write(File.join(ENV.fetch("RUNNER_TEMP"), "verify-release-artifacts.sh"), verifier.fetch("run"))
+          RUBY
+
+      - name: Exercise exact artifact verifier
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          verifier="$RUNNER_TEMP/verify-release-artifacts.sh"
+          test -s "$verifier"
+
+          root="$RUNNER_TEMP/release-verifier-cases"
+          tag='v9.88.0-$(touch tag-canary)-{literal}'
+          platforms=(windows-x64 windows-x86 windows-arm64 macos-x64 macos-arm64 linux-x64)
+
+          seed_case() {
+            local case_dir="$1"
+            mkdir -p "$case_dir/release-artifacts" "$case_dir/tmp"
+            local platform
+            for platform in "${platforms[@]}"; do
+              : > "$case_dir/release-artifacts/${platform}-${tag}.zip"
+            done
+          }
+
+          verify_case() {
+            local case_dir="$1"
+            (
+              cd "$case_dir"
+              RUNNER_TEMP="$case_dir/tmp" RELEASE_TAG="$tag" bash "$verifier"
+            )
+          }
+
+          expect_rejection() {
+            local case_dir="$1"
+            local reason="$2"
+            if verify_case "$case_dir"; then
+              echo "verifier accepted invalid case: $reason" >&2
+              exit 1
+            fi
+          }
+
+          positive="$root/positive"
+          seed_case "$positive"
+          verify_case "$positive"
+
+          missing="$root/missing"
+          seed_case "$missing"
+          rm "$missing/release-artifacts/linux-x64-${tag}.zip"
+          expect_rejection "$missing" "missing artifact"
+
+          extra="$root/extra"
+          seed_case "$extra"
+          : > "$extra/release-artifacts/extra-${tag}.zip"
+          expect_rejection "$extra" "extra artifact"
+
+          hidden="$root/hidden"
+          seed_case "$hidden"
+          : > "$hidden/release-artifacts/.unexpected"
+          expect_rejection "$hidden" "hidden extra entry"
+
+          directory="$root/directory"
+          seed_case "$directory"
+          rm "$directory/release-artifacts/linux-x64-${tag}.zip"
+          mkdir "$directory/release-artifacts/linux-x64-${tag}.zip"
+          expect_rejection "$directory" "directory replacing artifact"
+
+          symlink="$root/symlink"
+          seed_case "$symlink"
+          rm "$symlink/release-artifacts/linux-x64-${tag}.zip"
+          : > "$symlink/symlink-target"
+          ln -s ../symlink-target "$symlink/release-artifacts/linux-x64-${tag}.zip"
+          expect_rejection "$symlink" "symlink replacing artifact"
+
+          if find "$root" -name tag-canary -print -quit | grep -q .; then
+            echo "release tag content was evaluated as shell syntax" >&2
+            exit 1
+          fi
+
+          echo "Exact verifier accepted the six regular artifacts and rejected all five invalid sets."
